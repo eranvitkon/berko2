@@ -502,7 +502,7 @@
         <button class="icon-btn" onclick="toggleChat()" id="chat-toggle">💬 צ׳אט</button>
         <button class="icon-btn" onclick="exportState()" title="שמירת מצב לקובץ">💾 שמור</button>
         <button class="icon-btn" onclick="document.getElementById('import-file').click()" title="טעינת מצב מקובץ">📂 טען</button>
-        <input type="file" id="import-file" accept=".json" onchange="importState(event)">
+        <input type="file" id="import-file" accept=".json,.xls,.xlsx" onchange="importState(event)">
       </div>
     </div>
     <nav class="tabs">
@@ -859,16 +859,26 @@ function renderIngredients() {
   const search = state.ingSearch.trim().toLowerCase();
   let list = state.ingredients;
   if (search) list = list.filter(i => i.name.toLowerCase().includes(search));
-  tbody.innerHTML = list.map(ing => `
+  tbody.innerHTML = list.map(ing => {
+    const unitWord = ing.by_unit ? 'יח׳' : 'ג׳';
+    return `
     <tr class="${state.recentlyChanged.has(ing.name) ? 'recently-changed' : ''}">
       <td>${escapeHtml(ing.name)} ${ing.imputed ? '<span class="badge badge-imputed">לא מתומחר</span>' : ''}</td>
       <td>${ing.by_unit ? '<span class="badge badge-unit">לפי יחידה</span>' : '<span class="badge badge-weight">לפי משקל</span>'}</td>
-      <td><input type="number" class="price-input" step="0.0001" min="0" value="${ing.per_unit}" 
-        onchange="updateIngredientPrice('${escapeAttr(ing.name)}', this.value)"></td>
-      <td>${ing.by_unit ? NUM(ing.pack_weight) + ' יח׳' : NUM(ing.pack_weight) + ' ג׳'}</td>
-      <td>${ing.price_total > 0 ? ILS(ing.price_total) : '—'}</td>
-    </tr>
-  `).join('');
+      <td><input type="number" class="price-input" step="0.0001" min="0" value="${round4(ing.per_unit)}" 
+        onchange="updateIngredientField('${escapeAttr(ing.name)}', 'per_unit', this.value)"
+        title="מחיר ל${unitWord} בודד"></td>
+      <td><span style="display:inline-flex; align-items:center; gap:4px;">
+        <input type="number" class="price-input" style="width:70px;" step="any" min="0" value="${round4(ing.pack_weight)}" 
+          onchange="updateIngredientField('${escapeAttr(ing.name)}', 'pack_weight', this.value)"
+          title="כמות באריזה">
+        <span style="color: var(--text-faint); font-size: 12px;">${unitWord}</span>
+      </span></td>
+      <td><input type="number" class="price-input" step="0.01" min="0" value="${round4(ing.price_total)}" 
+        onchange="updateIngredientField('${escapeAttr(ing.name)}', 'price_total', this.value)"
+        title="מחיר האריזה כולה"></td>
+    </tr>`;
+  }).join('');
 }
 
 function renderClients() {
@@ -896,16 +906,33 @@ function renderClients() {
   `).join('');
 }
 
-function updateIngredientPrice(name, valueStr) {
+function round4(n) { return Math.round((n || 0) * 10000) / 10000; }
+
+function updateIngredientField(name, field, valueStr) {
   const value = parseFloat(valueStr);
-  if (isNaN(value) || value < 0) return;
+  if (isNaN(value) || value < 0) { renderIngredients(); return; }
   const ing = ingIndex[name];
   if (!ing) return;
-  ing.per_unit = value;
-  ing.price_total = value * ing.pack_weight;
+
+  if (field === 'per_unit') {
+    // User set the per-unit price directly → recompute pack price from it
+    ing.per_unit = value;
+    ing.price_total = value * ing.pack_weight;
+  } else if (field === 'pack_weight') {
+    // User changed pack size → keep pack price, recompute per-unit
+    if (value === 0) { renderIngredients(); return; }
+    ing.pack_weight = value;
+    ing.per_unit = ing.price_total / value;
+  } else if (field === 'price_total') {
+    // User set what they paid for the pack → recompute per-unit
+    ing.price_total = value;
+    ing.per_unit = ing.pack_weight > 0 ? value / ing.pack_weight : 0;
+  }
+
   ing.imputed = false;
   state.recentlyChanged.add(name);
-  setTimeout(() => { state.recentlyChanged.delete(name); renderIngredients(); }, 3000);
+  setTimeout(() => { state.recentlyChanged.delete(name); if (document.getElementById('tab-ingredients').classList.contains('active')) renderIngredients(); }, 3000);
+  renderIngredients();
   rerenderAll();
   showToast('המחיר עודכן');
 }
@@ -1155,6 +1182,13 @@ function exportState() {
 function importState(event) {
   const file = event.target.files[0];
   if (!file) return;
+  const ext = file.name.split('.').pop().toLowerCase();
+  if (ext === 'json') importJSON(file, event.target);
+  else if (ext === 'xls' || ext === 'xlsx') importExcel(file, event.target);
+  else { showToast('סוג קובץ לא נתמך', true); event.target.value = ''; }
+}
+
+function importJSON(file, inputEl) {
   const reader = new FileReader();
   reader.onload = (e) => {
     try {
@@ -1172,9 +1206,182 @@ function importState(event) {
       showToast('שגיאה בטעינת הקובץ', true);
       console.error(err);
     }
-    event.target.value = '';
+    inputEl.value = '';
   };
   reader.readAsText(file);
+}
+
+async function importExcel(file, inputEl) {
+  try {
+    if (typeof XLSX === 'undefined') {
+      showToast('טוען ספריית Excel...');
+      await loadSheetJS();
+    }
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const data = new Uint8Array(e.target.result);
+        const wb = XLSX.read(data, {type: 'array'});
+        const parsed = parseExcelData(wb);
+        const keepClients = state.clients.length > 0;
+        const msg = `יטענו ${parsed.ingredients.length} חומרי גלם ו-${parsed.recipes.length} מתכונים מ-Excel.` +
+                    (keepClients ? `\nהלקוחות הקיימים (${state.clients.length}) יישמרו.` : '') +
+                    `\n\nלהמשיך?`;
+        if (!confirm(msg)) { inputEl.value = ''; return; }
+        state.ingredients = parsed.ingredients;
+        state.recipes = parsed.recipes;
+        // clients are preserved
+        rebuildIndexes();
+        populateFilters();
+        rerenderAll();
+        showToast(`נטענו ${parsed.recipes.length} מתכונים`);
+      } catch (err) {
+        console.error(err);
+        showToast('שגיאה בקריאת Excel: ' + err.message, true);
+      }
+      inputEl.value = '';
+    };
+    reader.readAsArrayBuffer(file);
+  } catch (err) {
+    console.error(err);
+    showToast('שגיאה בטעינת ספריית Excel', true);
+    inputEl.value = '';
+  }
+}
+
+function loadSheetJS() {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = 'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js';
+    script.onload = resolve;
+    script.onerror = () => reject(new Error('Failed to load SheetJS'));
+    document.head.appendChild(script);
+  });
+}
+
+const NAME_NORMALIZE = {
+  "שמנת_מתוקה": "שמנת מתוקה", "חלב_קוקס": "חלב_קוקוס", "חלב קוקוס": "חלב_קוקוס",
+  "קמח חיטה לבן": "קמח חיטה", "קמח לבן": "קמח חיטה", "פאיטה": "פייטה",
+  "שקדים שלמים": "שקדים", "תפוחים": "תפוחים גראנד"
+};
+
+function parseExcelData(wb) {
+  // Try to identify sheets: prices and recipes
+  const sheetNames = wb.SheetNames;
+  let pricesName = null, recipesName = null;
+  for (const n of sheetNames) {
+    const low = n.toLowerCase();
+    if (!pricesName && (low.includes('price') || low.includes('מחיר'))) pricesName = n;
+    if (!recipesName && (low.includes('recipe') || low.includes('מתכון'))) recipesName = n;
+  }
+  if (!pricesName) pricesName = sheetNames[0];
+  if (!recipesName) recipesName = sheetNames.find(n => n !== pricesName) || sheetNames[1];
+  if (!pricesName || !recipesName) throw new Error('לא נמצאו 2 גליונות בקובץ');
+  
+  const priceRows = XLSX.utils.sheet_to_json(wb.Sheets[pricesName], {header: 1, defval: null});
+  const recipeRows = XLSX.utils.sheet_to_json(wb.Sheets[recipesName], {header: 1, defval: null});
+  
+  // ----- Parse Prices sheet (assume row 0 is header) -----
+  // Columns: מוצר | מחיר | איפה | משקל | מחיר לגרם
+  const ingredients = [];
+  for (let i = 1; i < priceRows.length; i++) {
+    const row = priceRows[i];
+    if (!row || row[0] == null) continue;
+    const name = String(row[0]).trim();
+    if (!name) continue;
+    const priceTotal = parseFloat(row[1]);
+    const weight = parseFloat(row[3]);
+    const perGramRaw = parseFloat(row[4]);
+    if (isNaN(priceTotal) || isNaN(weight)) continue;
+    const isByUnit = weight === 1;
+    const perUnit = !isNaN(perGramRaw) ? perGramRaw : (weight > 0 ? priceTotal / weight : 0);
+    const ing = {
+      name, price_total: priceTotal, pack_weight: weight,
+      per_unit: perUnit, by_unit: isByUnit
+    };
+    if (name === 'ביצים') {
+      // Special: eggs by piece (30 eggs per 1500g pack)
+      ing.by_unit = true;
+      ing.pack_weight = 30;
+      ing.per_unit = Math.round((priceTotal / 30) * 10000) / 10000;
+      ing.weight_per_unit_g = 50;
+    }
+    ingredients.push(ing);
+  }
+  
+  // ----- Parse Recipes sheet -----
+  // Columns: סוג | שם | כמות | חומר | יחידה | סכום
+  const recipesDict = {};
+  const recipeOrder = [];
+  for (let i = 1; i < recipeRows.length; i++) {
+    const row = recipeRows[i];
+    if (!row || row[1] == null) continue;
+    const name = String(row[1]).trim();
+    if (!name || name === 'nan') continue;
+    let ingName = row[3];
+    if (ingName == null) continue;
+    ingName = String(ingName).trim();
+    if (NAME_NORMALIZE[ingName]) ingName = NAME_NORMALIZE[ingName];
+    
+    const qtyRaw = row[2];
+    let qtyNumeric = null, qtyText = null;
+    if (qtyRaw !== null && qtyRaw !== undefined && qtyRaw !== '') {
+      const p = parseFloat(qtyRaw);
+      if (!isNaN(p) && typeof qtyRaw !== 'string') qtyNumeric = p;
+      else if (!isNaN(p)) qtyNumeric = p;
+      else qtyText = String(qtyRaw).trim();
+    }
+    
+    if (!recipesDict[name]) {
+      recipesDict[name] = {
+        name,
+        category: row[0] != null ? String(row[0]).trim() : 'אחר',
+        ingredients: []
+      };
+      recipeOrder.push(name);
+    }
+    const entry = { ingredient: ingName, is_recipe: false };
+    if (qtyNumeric !== null) entry.qty = qtyNumeric;
+    else { entry.qty_text = qtyText || ''; entry.qty = 0; }
+    recipesDict[name].ingredients.push(entry);
+  }
+  const recipes = recipeOrder.map(n => recipesDict[n]);
+  
+  // ----- Add imputed ingredients for items referenced but not priced -----
+  const ingNames = new Set(ingredients.map(i => i.name));
+  
+  // Try to get rates from the recipe rows for missing ingredients
+  const imputedRates = {};
+  for (let i = 1; i < recipeRows.length; i++) {
+    const row = recipeRows[i];
+    if (!row || row[3] == null) continue;
+    let ing = String(row[3]).trim();
+    if (NAME_NORMALIZE[ing]) ing = NAME_NORMALIZE[ing];
+    if (ingNames.has(ing)) continue;
+    const rate = parseFloat(row[4]);
+    if (!isNaN(rate) && rate > 0 && !(ing in imputedRates)) imputedRates[ing] = rate;
+  }
+  for (const [name, rate] of Object.entries(imputedRates)) {
+    ingredients.push({
+      name, price_total: rate * 1000, pack_weight: 1000,
+      per_unit: rate, by_unit: false, imputed: true
+    });
+    ingNames.add(name);
+  }
+  // Add truly missing (no rate available) with 0 price
+  const stillMissing = new Set();
+  for (const r of recipes) for (const ing of r.ingredients) {
+    if (!ingNames.has(ing.ingredient)) stillMissing.add(ing.ingredient);
+  }
+  for (const name of stillMissing) {
+    ingredients.push({
+      name, price_total: 0, pack_weight: 1000,
+      per_unit: 0, by_unit: false, imputed: true
+    });
+  }
+  
+  ingredients.sort((a, b) => a.name.localeCompare(b.name, 'he'));
+  return { ingredients, recipes };
 }
 
 // ===== Chat =====
