@@ -252,7 +252,23 @@
     font-family: inherit; font-size: 14px; color: var(--text);
     font-variant-numeric: tabular-nums; text-align: end;
   }
+  /* Remove number spinner arrows */
+  table.ingredients-list input.price-input::-webkit-outer-spin-button,
+  table.ingredients-list input.price-input::-webkit-inner-spin-button {
+    -webkit-appearance: none; margin: 0;
+  }
+  table.ingredients-list input.price-input[type=number] { -moz-appearance: textfield; }
   table.ingredients-list input.price-input:focus {
+    outline: none; background: var(--bg-elev);
+    border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint);
+  }
+  table.ingredients-list select.type-select {
+    background: var(--bg-soft); border: 1px solid var(--border);
+    border-radius: 6px; padding: 6px 8px;
+    font-family: inherit; font-size: 13px; color: var(--text);
+    cursor: pointer;
+  }
+  table.ingredients-list select.type-select:focus {
     outline: none; background: var(--bg-elev);
     border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-tint);
   }
@@ -500,7 +516,8 @@
       <h1>חישוב עלויות <span class="accent">מתכונים</span></h1>
       <div class="header-actions">
         <button class="icon-btn" onclick="toggleChat()" id="chat-toggle">💬 צ׳אט</button>
-        <button class="icon-btn" onclick="exportState()" title="שמירת מצב לקובץ">💾 שמור</button>
+        <button class="icon-btn" onclick="exportState()" title="שמירת מצב לקובץ JSON">💾 שמור</button>
+        <button class="icon-btn" onclick="exportExcel()" title="ייצוא לאקסל באותו מבנה">📊 ייצוא Excel</button>
         <button class="icon-btn" onclick="document.getElementById('import-file').click()" title="טעינת מצב מקובץ">📂 טען</button>
         <input type="file" id="import-file" accept=".json,.xls,.xlsx" onchange="importState(event)">
       </div>
@@ -861,21 +878,27 @@ function renderIngredients() {
   if (search) list = list.filter(i => i.name.toLowerCase().includes(search));
   tbody.innerHTML = list.map(ing => {
     const unitWord = ing.by_unit ? 'יח׳' : 'ג׳';
+    const nm = escapeAttr(ing.name);
     return `
     <tr class="${state.recentlyChanged.has(ing.name) ? 'recently-changed' : ''}">
       <td>${escapeHtml(ing.name)} ${ing.imputed ? '<span class="badge badge-imputed">לא מתומחר</span>' : ''}</td>
-      <td>${ing.by_unit ? '<span class="badge badge-unit">לפי יחידה</span>' : '<span class="badge badge-weight">לפי משקל</span>'}</td>
-      <td><input type="number" class="price-input" step="0.0001" min="0" value="${round4(ing.per_unit)}" 
-        onchange="updateIngredientField('${escapeAttr(ing.name)}', 'per_unit', this.value)"
+      <td>
+        <select class="type-select" onchange="updateIngredientType('${nm}', this.value)" title="אופן מדידה">
+          <option value="weight" ${!ing.by_unit ? 'selected' : ''}>לפי משקל</option>
+          <option value="unit" ${ing.by_unit ? 'selected' : ''}>לפי יחידה</option>
+        </select>
+      </td>
+      <td><input type="text" inputmode="decimal" class="price-input" value="${fmtPrice(ing.per_unit)}" 
+        onchange="updateIngredientField('${nm}', 'per_unit', this.value)"
         title="מחיר ל${unitWord} בודד"></td>
       <td><span style="display:inline-flex; align-items:center; gap:4px;">
-        <input type="number" class="price-input" style="width:70px;" step="any" min="0" value="${round4(ing.pack_weight)}" 
-          onchange="updateIngredientField('${escapeAttr(ing.name)}', 'pack_weight', this.value)"
+        <input type="text" inputmode="decimal" class="price-input" style="width:70px;" value="${fmtQty(ing.pack_weight)}" 
+          onchange="updateIngredientField('${nm}', 'pack_weight', this.value)"
           title="כמות באריזה">
         <span style="color: var(--text-faint); font-size: 12px;">${unitWord}</span>
       </span></td>
-      <td><input type="number" class="price-input" step="0.01" min="0" value="${round4(ing.price_total)}" 
-        onchange="updateIngredientField('${escapeAttr(ing.name)}', 'price_total', this.value)"
+      <td><input type="text" inputmode="decimal" class="price-input" value="${fmtPrice(ing.price_total)}" 
+        onchange="updateIngredientField('${nm}', 'price_total', this.value)"
         title="מחיר האריזה כולה"></td>
     </tr>`;
   }).join('');
@@ -908,8 +931,39 @@ function renderClients() {
 
 function round4(n) { return Math.round((n || 0) * 10000) / 10000; }
 
+// Parse a typed string into a number (handles comma as decimal separator, strips stray chars)
+function parsePrice(str) {
+  if (typeof str === 'number') return str;
+  const cleaned = String(str).trim().replace(/,/g, '.').replace(/[^\d.\-]/g, '');
+  return parseFloat(cleaned);
+}
+
+// Format a price for display in the input: always at least 2 decimals, up to 4 if needed
+function fmtPrice(n) {
+  const r = Math.round((n || 0) * 10000) / 10000;
+  const decimals = (r.toString().split('.')[1] || '').length;
+  return r.toFixed(Math.max(2, Math.min(4, decimals)));
+}
+
+// Format a quantity (pack size) — whole numbers stay whole, otherwise show decimals
+function fmtQty(n) {
+  const r = Math.round((n || 0) * 1000) / 1000;
+  return Number.isInteger(r) ? String(r) : String(r);
+}
+
+function updateIngredientType(name, value) {
+  const ing = ingIndex[name];
+  if (!ing) return;
+  ing.by_unit = (value === 'unit');
+  state.recentlyChanged.add(name);
+  setTimeout(() => { state.recentlyChanged.delete(name); if (document.getElementById('tab-ingredients').classList.contains('active')) renderIngredients(); }, 3000);
+  renderIngredients();
+  rerenderAll();
+  showToast('אופן המדידה עודכן');
+}
+
 function updateIngredientField(name, field, valueStr) {
-  const value = parseFloat(valueStr);
+  const value = parsePrice(valueStr);
   if (isNaN(value) || value < 0) { renderIngredients(); return; }
   const ing = ingIndex[name];
   if (!ing) return;
@@ -1179,6 +1233,101 @@ function exportState() {
   showToast('המצב הורד');
 }
 
+async function exportExcel() {
+  try {
+    if (typeof XLSX === 'undefined') { showToast('טוען ספריית Excel...'); await loadSheetJS(); }
+
+    // ----- Prices sheet (same structure: מוצר | מחיר | איפה | משקל | מחיר לגרם) -----
+    const priceHeader = ['מוצר', 'מחיר', 'איפה', 'משקל', 'מחיר לגרם'];
+    const priceData = [priceHeader];
+    // keep original ingredient order-ish: sort by name in Hebrew
+    const ingSorted = [...state.ingredients].sort((a, b) => a.name.localeCompare(b.name, 'he'));
+    ingSorted.forEach(i => {
+      priceData.push([
+        i.name,
+        round2(i.price_total),
+        i.where || '',
+        round4(i.pack_weight),
+        round4(i.per_unit)
+      ]);
+    });
+    const wsPrices = XLSX.utils.aoa_to_sheet(priceData);
+    wsPrices['!cols'] = [{wch: 22}, {wch: 10}, {wch: 12}, {wch: 10}, {wch: 12}];
+
+    // ----- Recipes sheet (same structure: סוג | שם | כמות | חומר | יחידה | סכום) -----
+    const recHeader = ['סוג', 'שם', 'כמות', 'חומר', 'יחידה', 'סכום'];
+    const recData = [recHeader];
+    state.recipes.forEach(r => {
+      const calc = calcRecipe(r);
+      r.ingredients.forEach((line, idx) => {
+        const cl = calc.lines[idx] || {};
+        let rate = 0;
+        if (line.is_recipe) {
+          const sub = recipeIndex[line.ingredient];
+          if (sub) {
+            const sc = calcRecipe(sub);
+            rate = sc.total_weight_g > 0 ? sc.total_cost / sc.total_weight_g : 0;
+          }
+        } else {
+          const ing = ingIndex[line.ingredient];
+          rate = ing ? ing.per_unit : 0;
+        }
+        const qty = (line.qty_text && line.qty_text !== '') ? line.qty_text : line.qty;
+        recData.push([
+          r.category,
+          r.name,
+          qty,
+          line.ingredient,
+          round4(rate),
+          round2(cl.cost || 0)
+        ]);
+      });
+    });
+    const wsRecipes = XLSX.utils.aoa_to_sheet(recData);
+    wsRecipes['!cols'] = [{wch: 12}, {wch: 22}, {wch: 10}, {wch: 20}, {wch: 12}, {wch: 10}];
+
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, wsPrices, 'Prices');
+    XLSX.utils.book_append_sheet(wb, wsRecipes, 'Recipes');
+
+    // ----- Optional Clients sheet (only if there are clients) -----
+    if (state.clients.length > 0) {
+      const clientHeader = ['לקוח', 'הערות', 'מתכון', 'כמות', 'עלות יחידה', 'עלות שורה'];
+      const clientData = [clientHeader];
+      state.clients.forEach(c => {
+        const calc = calcClient(c);
+        if (calc.breakdown.length === 0) {
+          clientData.push([c.name, c.notes || '', '', '', '', '']);
+        } else {
+          calc.breakdown.forEach((b, idx) => {
+            clientData.push([
+              idx === 0 ? c.name : '',
+              idx === 0 ? (c.notes || '') : '',
+              b.recipe_name,
+              b.quantity,
+              b.missing ? '' : round2(b.unit_cost),
+              b.missing ? 'מתכון חסר' : round2(b.line_cost)
+            ]);
+          });
+          // total row
+          clientData.push(['', '', '', '', 'סה"כ', round2(calc.total)]);
+        }
+      });
+      const wsClients = XLSX.utils.aoa_to_sheet(clientData);
+      wsClients['!cols'] = [{wch: 20}, {wch: 24}, {wch: 22}, {wch: 8}, {wch: 12}, {wch: 12}];
+      XLSX.utils.book_append_sheet(wb, wsClients, 'Clients');
+    }
+
+    XLSX.writeFile(wb, `recipe-costs-${new Date().toISOString().slice(0,10)}.xlsx`);
+    showToast('האקסל הורד');
+  } catch (err) {
+    console.error(err);
+    showToast('שגיאה בייצוא Excel: ' + err.message, true);
+  }
+}
+
+function round2(n) { return Math.round((n || 0) * 100) / 100; }
+
 function importState(event) {
   const file = event.target.files[0];
   if (!file) return;
@@ -1297,7 +1446,8 @@ function parseExcelData(wb) {
     const perUnit = !isNaN(perGramRaw) ? perGramRaw : (weight > 0 ? priceTotal / weight : 0);
     const ing = {
       name, price_total: priceTotal, pack_weight: weight,
-      per_unit: perUnit, by_unit: isByUnit
+      per_unit: perUnit, by_unit: isByUnit,
+      where: row[2] != null ? String(row[2]).trim() : ''
     };
     if (name === 'ביצים') {
       // Special: eggs by piece (30 eggs per 1500g pack)
